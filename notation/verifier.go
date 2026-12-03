@@ -53,26 +53,71 @@ type VerifierOptions struct {
 	// https://github.com/notaryproject/notation-go/blob/v1.3.0/plugin/manager.go#L33
 	// Optional.
 	PluginManager plugin.Manager
+
+	// PluginConfig is passed to Notation verification plugins on every
+	// verification, the same as `notation verify --plugin-config key=value`.
+	// Used for example by the AWS Signer plugin for `aws-region` when the
+	// verifier runs in a different region than the signing profile. Optional.
+	PluginConfig map[string]string
+
+	// CRL configures the CRL fetcher used for revocation checks. Optional.
+	// Revocation is checked regardless: notation-go tries OCSP first and falls
+	// back to CRL. When nil, notation-go's default uncached CRL fetcher is used.
+	CRL *CRLOptions
 }
 
 // Verifier is a ratify.Verifier implementation that verifies Notation
 // signatures.
 type Verifier struct {
-	name     string
-	verifier notation.Verifier
+	name         string
+	verifier     notation.Verifier
+	pluginConfig map[string]string
 }
 
 // NewVerifier creates a new Notation verifier.
 func NewVerifier(opts *VerifierOptions) (*Verifier, error) {
-	v, err := verifier.New(opts.TrustPolicyDoc, opts.TrustStore, opts.PluginManager)
+	if opts == nil {
+		return nil, fmt.Errorf("verifier options cannot be nil")
+	}
+	if opts.Name == "" {
+		return nil, fmt.Errorf("verifier name cannot be empty")
+	}
+	// TrustStore is an interface, so notation-go's untyped-nil check misses a
+	// typed-nil value, which would panic during verification; guard it here.
+	if isNil(opts.TrustStore) {
+		return nil, fmt.Errorf("trust store cannot be nil")
+	}
+
+	notationVerifier, err := opts.toNotationVerifier()
 	if err != nil {
-		return nil, fmt.Errorf("failed to create notation verifier: %w", err)
+		return nil, err
 	}
 
 	return &Verifier{
-		name:     opts.Name,
-		verifier: v,
+		name:         opts.Name,
+		verifier:     notationVerifier,
+		pluginConfig: opts.PluginConfig,
 	}, nil
+}
+
+// toNotationVerifier builds the underlying notation.Verifier from opts, wiring
+// CRL revocation validators when CRL checking is configured.
+func (opts *VerifierOptions) toNotationVerifier() (notation.Verifier, error) {
+	notationVerifierOpts := verifier.VerifierOptions{}
+	if opts.CRL != nil {
+		codeSigningValidator, timestampingValidator, err := newCRLHandler().revocationValidators(opts.CRL)
+		if err != nil {
+			return nil, err
+		}
+		notationVerifierOpts.RevocationCodeSigningValidator = codeSigningValidator
+		notationVerifierOpts.RevocationTimestampingValidator = timestampingValidator
+	}
+
+	v, err := verifier.NewWithOptions(opts.TrustPolicyDoc, opts.TrustStore, opts.PluginManager, notationVerifierOpts)
+	if err != nil {
+		return nil, fmt.Errorf("failed to create notation verifier: %w", err)
+	}
+	return v, nil
 }
 
 // Name returns the name of the verifier.
@@ -108,10 +153,20 @@ func (v *Verifier) Verify(ctx context.Context, opts *ratify.VerifyOptions) (*rat
 	verifyOpts := notation.VerifierVerifyOptions{
 		SignatureMediaType: signatureDesc.MediaType,
 		ArtifactReference:  opts.Repository + "@" + opts.SubjectDescriptor.Digest.String(),
+		PluginConfig:       v.pluginConfig,
 	}
 	outcome, err := v.verifier.Verify(ctx, opts.SubjectDescriptor, signatureBlob, verifyOpts)
 	if err != nil {
 		result.Err = err
+		return result, nil
+	}
+
+	// A trust policy whose verification level is "skip" makes notation-go
+	// return an outcome with no envelope content and no error, so there is no
+	// certificate chain to report. notation-go guards the same field in
+	// VerificationOutcome.UserMetadata.
+	if outcome.EnvelopeContent == nil {
+		result.Description = "Notation signature verification skipped by the trust policy"
 		return result, nil
 	}
 
