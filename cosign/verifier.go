@@ -46,9 +46,10 @@ const (
 	mediaTypeSigstoreBundle01        = "application/vnd.dev.sigstore.bundle+json;version=0.1"
 	mediaTypeSimpleSigning           = "application/vnd.dev.cosign.simplesigning.v1+json"
 
-	annotationKeyBundle    = "dev.sigstore.cosign/bundle"
-	annotationKeyCert      = "dev.sigstore.cosign/certificate"
-	annotationKeySignature = "dev.cosignproject.cosign/signature"
+	annotationKeyBundle           = "dev.sigstore.cosign/bundle"
+	annotationKeyCert             = "dev.sigstore.cosign/certificate"
+	annotationKeyRFC3161Timestamp = "dev.sigstore.cosign/rfc3161timestamp"
+	annotationKeySignature        = "dev.cosignproject.cosign/signature"
 )
 
 // PublicKeyConfig contains the configuration for key-based verification.
@@ -77,7 +78,9 @@ type VerifierOptions struct {
 	Name string
 
 	// TrustedRoot defines the trusted root for verification. For keyless verification,
-	// this will contain Fulcio certificates and Rekor public keys. Optional.
+	// this will contain Fulcio certificates and Rekor public keys. It also
+	// provides the timestamping authorities used to verify RFC3161 timestamps
+	// attached to signatures. Optional.
 	// If not provided, the default Sigstore trusted root will be used.
 	TrustedRoot *root.TrustedRoot
 
@@ -89,7 +92,8 @@ type VerifierOptions struct {
 	IdentityPolicies []verify.PolicyOption
 
 	// IgnoreTLog when set to true, skips Artifact transparency log verification.
-	// Only applies to keyless verification. Optional, defaults to false.
+	// Applies to both keyless and key-based verification. Optional, defaults to
+	// false.
 	IgnoreTLog bool
 
 	// IgnoreCTLog when set to true, skips certificate transparency log verification.
@@ -355,10 +359,16 @@ func getBundleVerificationMaterial(manifestLayer ocispec.Descriptor, ignoreTlog 
 		}
 	}
 
-	// 2. Construct the verification material based on the type of verification
+	// 2. Get the RFC3161 timestamps
+	timestampVerificationData, err := getVerificationMaterialTimestampData(manifestLayer)
+	if err != nil {
+		return nil, fmt.Errorf("error getting RFC3161 timestamp: %w", err)
+	}
+
+	// 3. Construct the verification material based on the type of verification
 	verificationMaterial := &protobundle.VerificationMaterial{
 		TlogEntries:               tlogEntries,
-		TimestampVerificationData: nil, // TODO: support RFC3161Timestamp.
+		TimestampVerificationData: timestampVerificationData,
 	}
 	// If getPublicKeys is nil, this indicates keyless verification.
 	// If getPublicKeys is non-nil, this indicates key-based verification.
@@ -509,6 +519,45 @@ func getVerificationMaterialTlogEntries(manifestLayer ocispec.Descriptor) ([]*pr
 				SignedEntryTimestamp: signedEntryTimestamp,
 			},
 			CanonicalizedBody: bodyDecoded,
+		},
+	}, nil
+}
+
+// rfc3161TimestampAnnotation represents the structure of the RFC3161 timestamp
+// annotation that `cosign sign --timestamp-server-url` attaches to the simple
+// signing layer.
+type rfc3161TimestampAnnotation struct {
+	// SignedRFC3161Timestamp is the DER encoded RFC3161 TimeStampResponse over
+	// the signature, base64 encoded in the annotation.
+	SignedRFC3161Timestamp []byte `json:"SignedRFC3161Timestamp"`
+}
+
+// getVerificationMaterialTimestampData returns the verification material
+// RFC3161 timestamp data from the simple signing layer. It returns nil if the
+// layer carries no RFC3161 timestamp.
+func getVerificationMaterialTimestampData(manifestLayer ocispec.Descriptor) (*protobundle.TimestampVerificationData, error) {
+	// 1. Get the RFC3161 timestamp annotation from the manifest layer. Like
+	// cosign, treat an empty annotation as no timestamp.
+	annotation := manifestLayer.Annotations[annotationKeyRFC3161Timestamp]
+	if annotation == "" {
+		return nil, nil
+	}
+
+	// 2. Unmarshal the annotation into an rfc3161TimestampAnnotation.
+	var timestamp rfc3161TimestampAnnotation
+	if err := json.Unmarshal([]byte(annotation), &timestamp); err != nil {
+		return nil, fmt.Errorf("error unmarshaling RFC3161 timestamp annotation: %w", err)
+	}
+	if len(timestamp.SignedRFC3161Timestamp) == 0 {
+		return nil, errors.New("signed RFC3161 timestamp is missing")
+	}
+
+	// 3. Construct the timestamp verification data.
+	return &protobundle.TimestampVerificationData{
+		Rfc3161Timestamps: []*protocommon.RFC3161SignedTimestamp{
+			{
+				SignedTimestamp: timestamp.SignedRFC3161Timestamp,
+			},
 		},
 	}, nil
 }

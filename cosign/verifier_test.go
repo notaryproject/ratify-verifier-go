@@ -28,6 +28,7 @@ import (
 	"encoding/json"
 	"encoding/pem"
 	"fmt"
+	"maps"
 	"math/big"
 	"net"
 	"strings"
@@ -40,6 +41,7 @@ import (
 	ocispec "github.com/opencontainers/image-spec/specs-go/v1"
 	protocommon "github.com/sigstore/protobuf-specs/gen/pb-go/common/v1"
 	"github.com/sigstore/sigstore-go/pkg/root"
+	"github.com/sigstore/sigstore-go/pkg/testing/ca"
 	"github.com/sigstore/sigstore-go/pkg/tuf"
 	"github.com/sigstore/sigstore-go/pkg/verify"
 )
@@ -998,6 +1000,176 @@ func TestGetBundleVerificationMaterial(t *testing.T) {
 						t.Errorf("Expected tlog entries when not ignored")
 					}
 				}
+			}
+		})
+	}
+}
+
+func TestGetVerificationMaterialTimestampData(t *testing.T) {
+	signedTimestamp := []byte("test-timestamp-response")
+
+	tests := []struct {
+		name          string
+		annotations   map[string]string
+		wantTimestamp []byte
+		expectError   bool
+	}{
+		{
+			name:          "no annotation",
+			annotations:   map[string]string{},
+			wantTimestamp: nil,
+		},
+		{
+			name: "empty annotation",
+			annotations: map[string]string{
+				annotationKeyRFC3161Timestamp: "",
+			},
+			wantTimestamp: nil,
+		},
+		{
+			name: "valid annotation",
+			annotations: map[string]string{
+				annotationKeyRFC3161Timestamp: `{"SignedRFC3161Timestamp":"` + base64.StdEncoding.EncodeToString(signedTimestamp) + `"}`,
+			},
+			wantTimestamp: signedTimestamp,
+		},
+		{
+			name: "invalid JSON",
+			annotations: map[string]string{
+				annotationKeyRFC3161Timestamp: "invalid json",
+			},
+			expectError: true,
+		},
+		{
+			name: "invalid base64",
+			annotations: map[string]string{
+				annotationKeyRFC3161Timestamp: `{"SignedRFC3161Timestamp":"invalid base64!"}`,
+			},
+			expectError: true,
+		},
+		{
+			name: "missing SignedRFC3161Timestamp",
+			annotations: map[string]string{
+				annotationKeyRFC3161Timestamp: `{}`,
+			},
+			expectError: true,
+		},
+		{
+			name: "empty SignedRFC3161Timestamp",
+			annotations: map[string]string{
+				annotationKeyRFC3161Timestamp: `{"SignedRFC3161Timestamp":""}`,
+			},
+			expectError: true,
+		},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			layer := ocispec.Descriptor{Annotations: tt.annotations}
+			result, err := getVerificationMaterialTimestampData(layer)
+			if tt.expectError {
+				if err == nil {
+					t.Fatalf("Expected error but got none")
+				}
+				return
+			}
+			if err != nil {
+				t.Fatalf("Unexpected error: %v", err)
+			}
+
+			if tt.wantTimestamp == nil {
+				if result != nil {
+					t.Fatalf("Expected no timestamp verification data, got %v", result)
+				}
+				return
+			}
+			if result == nil || len(result.Rfc3161Timestamps) != 1 {
+				t.Fatalf("Expected exactly one RFC3161 timestamp, got %v", result)
+			}
+			if got := result.Rfc3161Timestamps[0].SignedTimestamp; string(got) != string(tt.wantTimestamp) {
+				t.Errorf("Expected signed timestamp %q, got %q", tt.wantTimestamp, got)
+			}
+		})
+	}
+}
+
+func TestGetBundleVerificationMaterial_RFC3161Timestamp(t *testing.T) {
+	_, publicKey, err := generateTestKey()
+	if err != nil {
+		t.Fatalf("Failed to generate test key: %v", err)
+	}
+	certPEM, err := generateTestCertificate(publicKey)
+	if err != nil {
+		t.Fatalf("Failed to generate test certificate: %v", err)
+	}
+	getPublicKeys := (&testTrustedPublicKeys{
+		configs: []*PublicKeyConfig{{PublicKey: publicKey}},
+	}).GetPublicKeys
+	signedTimestamp := []byte("test-timestamp-response")
+
+	tests := []struct {
+		name          string
+		annotation    string
+		getPublicKeys func(ctx context.Context) ([]*PublicKeyConfig, error)
+		wantTimestamp bool
+		expectError   bool
+	}{
+		{
+			name:          "keyless with timestamp",
+			annotation:    `{"SignedRFC3161Timestamp":"` + base64.StdEncoding.EncodeToString(signedTimestamp) + `"}`,
+			wantTimestamp: true,
+		},
+		{
+			name:          "key-based with timestamp",
+			annotation:    `{"SignedRFC3161Timestamp":"` + base64.StdEncoding.EncodeToString(signedTimestamp) + `"}`,
+			getPublicKeys: getPublicKeys,
+			wantTimestamp: true,
+		},
+		{
+			name:          "without timestamp",
+			wantTimestamp: false,
+		},
+		{
+			name:        "malformed timestamp",
+			annotation:  "invalid json",
+			expectError: true,
+		},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			layer := ocispec.Descriptor{
+				Annotations: map[string]string{
+					annotationKeyCert: certPEM,
+				},
+			}
+			if tt.annotation != "" {
+				layer.Annotations[annotationKeyRFC3161Timestamp] = tt.annotation
+			}
+
+			result, err := getBundleVerificationMaterial(layer, true, tt.getPublicKeys)
+			if tt.expectError {
+				if err == nil {
+					t.Fatalf("Expected error but got none")
+				}
+				if !strings.Contains(err.Error(), "error getting RFC3161 timestamp") {
+					t.Errorf("Expected RFC3161 timestamp error, got: %v", err)
+				}
+				return
+			}
+			if err != nil {
+				t.Fatalf("Unexpected error: %v", err)
+			}
+
+			if !tt.wantTimestamp {
+				if result.TimestampVerificationData != nil {
+					t.Errorf("Expected no timestamp verification data, got %v", result.TimestampVerificationData)
+				}
+				return
+			}
+			timestamps := result.GetTimestampVerificationData().GetRfc3161Timestamps()
+			if len(timestamps) != 1 || string(timestamps[0].GetSignedTimestamp()) != string(signedTimestamp) {
+				t.Errorf("Expected the RFC3161 timestamp from the annotation, got %v", timestamps)
 			}
 		})
 	}
@@ -2510,6 +2682,213 @@ func TestVerifier_IgnoreCTLog(t *testing.T) {
 			}
 			if result.Err != nil {
 				t.Fatalf("expected verification to succeed with ignoreCTLog=%v, got error: %v", tt.ignoreCTLog, result.Err)
+			}
+		})
+	}
+}
+
+// withRFC3161Timestamp returns a copy of the simple signing layer with an RFC3161
+// timestamp annotation, as attached by `cosign sign --timestamp-server-url`,
+// whose timestamp response over the layer signature is issued by the
+// timestamping authority of the given virtual Sigstore.
+func withRFC3161Timestamp(t *testing.T, layer ocispec.Descriptor, tsa *ca.VirtualSigstore) ocispec.Descriptor {
+	t.Helper()
+
+	sig, err := base64.StdEncoding.DecodeString(layer.Annotations[annotationKeySignature])
+	if err != nil {
+		t.Fatalf("failed to decode signature: %v", err)
+	}
+	timestampResponse, err := tsa.TimestampResponse(sig)
+	if err != nil {
+		t.Fatalf("failed to create timestamp response: %v", err)
+	}
+	annotation, err := json.Marshal(map[string][]byte{
+		"SignedRFC3161Timestamp": timestampResponse,
+	})
+	if err != nil {
+		t.Fatalf("failed to marshal RFC3161 timestamp annotation: %v", err)
+	}
+
+	annotations := maps.Clone(layer.Annotations)
+	annotations[annotationKeyRFC3161Timestamp] = string(annotation)
+	layer.Annotations = annotations
+	return layer
+}
+
+// signKeylessLayer builds a cosign simple-signing layer signed with a
+// short-lived certificate issued by the Fulcio CA of the given virtual
+// Sigstore. Like signKeyLayer, the layer carries no transparency-log bundle
+// and no timestamp.
+func signKeylessLayer(t *testing.T, vs *ca.VirtualSigstore, identity, issuer string) ocispec.Descriptor {
+	t.Helper()
+
+	leafCert, leafKey, err := vs.GenerateLeafCert(identity, issuer)
+	if err != nil {
+		t.Fatalf("failed to generate leaf certificate: %v", err)
+	}
+	priv, ok := leafKey.(*ecdsa.PrivateKey)
+	if !ok {
+		t.Fatalf("expected an ECDSA leaf key, got %T", leafKey)
+	}
+
+	layer := signKeyLayer(t, priv)
+	layer.Annotations[annotationKeyCert] = string(pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE", Bytes: leafCert.Raw}))
+	return layer
+}
+
+// TestVerifier_RFC3161Timestamp verifies that an RFC3161 timestamp attached to
+// a signature without a transparency-log entry is verified against the
+// timestamping authorities of the trusted root and satisfies the observer
+// timestamp requirement for both key-based and keyless verification.
+func TestVerifier_RFC3161Timestamp(t *testing.T) {
+	ctx := context.Background()
+	repo := "test/repo"
+	identity := "signer@example.com"
+	issuer := "https://issuer.example.com"
+
+	vs, err := ca.NewVirtualSigstore()
+	if err != nil {
+		t.Fatalf("failed to create virtual sigstore: %v", err)
+	}
+	trustedRoot, err := root.NewTrustedRoot(root.TrustedRootMediaType01,
+		vs.FulcioCertificateAuthorities(), vs.CTLogs(), vs.TimestampingAuthorities(), vs.RekorLogs())
+	if err != nil {
+		t.Fatalf("failed to create trusted root: %v", err)
+	}
+	// untrustedTSA is a timestamping authority missing from the trusted root.
+	untrustedTSA, err := ca.NewVirtualSigstore()
+	if err != nil {
+		t.Fatalf("failed to create virtual sigstore: %v", err)
+	}
+
+	priv, pub, err := generateTestKey()
+	if err != nil {
+		t.Fatalf("failed to generate test key: %v", err)
+	}
+	keyLayer := signKeyLayer(t, priv)
+	keylessLayer := signKeylessLayer(t, vs, identity, issuer)
+
+	keyOpts := func(validityPeriodEnd time.Time) *VerifierOptions {
+		return &VerifierOptions{
+			Name:        "test-verifier",
+			TrustedRoot: trustedRoot,
+			GetPublicKeys: (&testTrustedPublicKeys{
+				configs: []*PublicKeyConfig{
+					{
+						PublicKey:          pub,
+						SignatureAlgorithm: crypto.SHA256,
+						ValidityPeriodEnd:  validityPeriodEnd,
+					},
+				},
+			}).GetPublicKeys,
+			IdentityPolicies: []verify.PolicyOption{verify.WithKey()},
+			IgnoreTLog:       true,
+		}
+	}
+	certIdentity, err := verify.NewShortCertificateIdentity(issuer, "", identity, "")
+	if err != nil {
+		t.Fatalf("failed to create certificate identity: %v", err)
+	}
+	keylessOpts := &VerifierOptions{
+		Name:             "test-verifier",
+		TrustedRoot:      trustedRoot,
+		IdentityPolicies: []verify.PolicyOption{verify.WithCertificateIdentity(certIdentity)},
+		IgnoreTLog:       true,
+		IgnoreCTLog:      true,
+	}
+
+	// errNoObserverTimestamp is reported when no trusted observer timestamp is
+	// found for a signature.
+	errNoObserverTimestamp := "threshold not met for verified signed & log entry integrated timestamps"
+
+	tests := []struct {
+		name  string
+		opts  *VerifierOptions
+		layer ocispec.Descriptor
+		// wantErr is a substring of the expected signature verification
+		// error, or empty if the signature is expected to verify.
+		wantErr string
+	}{
+		{
+			name:  "key-based with trusted timestamp",
+			opts:  keyOpts(time.Time{}),
+			layer: withRFC3161Timestamp(t, keyLayer, vs),
+		},
+		{
+			name:    "key-based without timestamp",
+			opts:    keyOpts(time.Time{}),
+			layer:   keyLayer,
+			wantErr: errNoObserverTimestamp,
+		},
+		{
+			name:    "key-based with untrusted timestamp",
+			opts:    keyOpts(time.Time{}),
+			layer:   withRFC3161Timestamp(t, keyLayer, untrustedTSA),
+			wantErr: errNoObserverTimestamp,
+		},
+		{
+			name:    "key-based with timestamp after key validity period",
+			opts:    keyOpts(time.Now().Add(-time.Hour)),
+			layer:   withRFC3161Timestamp(t, keyLayer, vs),
+			wantErr: "signature time outside of public key validity window",
+		},
+		{
+			name:  "keyless with trusted timestamp",
+			opts:  keylessOpts,
+			layer: withRFC3161Timestamp(t, keylessLayer, vs),
+		},
+		{
+			name:    "keyless without timestamp",
+			opts:    keylessOpts,
+			layer:   keylessLayer,
+			wantErr: errNoObserverTimestamp,
+		},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			manifestBytes, err := createTestManifest([]ocispec.Descriptor{tt.layer})
+			if err != nil {
+				t.Fatalf("failed to create test manifest: %v", err)
+			}
+			artifactDesc := ocispec.Descriptor{
+				ArtifactType: mediaTypeCosignArtifactSignature,
+				MediaType:    ocispec.MediaTypeImageManifest,
+				Digest:       digest.FromBytes(manifestBytes),
+				Size:         int64(len(manifestBytes)),
+			}
+			store := newMockStore()
+			store.addManifest(repo, artifactDesc, manifestBytes)
+
+			verifier, err := NewVerifier(tt.opts)
+			if err != nil {
+				t.Fatalf("failed to create verifier: %v", err)
+			}
+
+			result, err := verifier.Verify(ctx, &ratify.VerifyOptions{
+				Store:              store,
+				Repository:         repo,
+				ArtifactDescriptor: artifactDesc,
+			})
+			if err != nil {
+				t.Fatalf("unexpected error during verification: %v", err)
+			}
+
+			reports := result.Detail.(map[string][]*layerReport)["verifiedSignatures"]
+			if len(reports) != 1 {
+				t.Fatalf("expected 1 layer report, got %d", len(reports))
+			}
+			if tt.wantErr == "" {
+				if result.Err != nil {
+					t.Fatalf("expected verification to succeed, got error: %v (layer error: %v)", result.Err, reports[0].Error)
+				}
+				return
+			}
+			if result.Err == nil {
+				t.Fatalf("expected verification to fail, but it succeeded")
+			}
+			if reports[0].Error == nil || !strings.Contains(reports[0].Error.Error(), tt.wantErr) {
+				t.Fatalf("expected layer error containing %q, got: %v", tt.wantErr, reports[0].Error)
 			}
 		})
 	}

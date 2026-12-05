@@ -235,6 +235,15 @@ Here is a sample output for the key-based verify, and following checks were perf
 | **Transparency Log Verification** | Verifies inclusion of the signature in the **Rekor Transparency Log** for audibility. | The artifact, its signature, the Rekor entry is optional. For identity-based verification, certificate identity and certificate OIDC issuer is required. |
 | **Timestamp Verification**        | Verifies the **timestamp** of the signature to prevent time-based attacks. | Sigstore clients relying on Rekor to provide the timestamp use the entry’s inclusion time by default. Sigstore also supports signed timestamps. Trusted Timestamp Authorities (TSAs) issue signed timestamps following the RFC 3161 specification. During verification, verifiers will use the TSA’s provided certificate chain to verify signed timestamps.|
 
+### RFC 3161 Timestamps
+
+Cosign attaches an RFC 3161 signed timestamp to the signature layer, in the `dev.sigstore.cosign/rfc3161timestamp` annotation, when signing with `cosign sign --timestamp-server-url <TSA URL>`. `ratify-verifier-go` verifies this timestamp against the timestamping authorities of the trusted root (`VerifierOptions.TrustedRoot`, or the default Sigstore trusted root, which includes the Sigstore public-good TSA) and counts it as an observer timestamp, the same as the integrated time of a Rekor entry:
+
+- A signature that was not uploaded to the transparency log (`cosign sign --tlog-upload=false`) can be verified with `IgnoreTLog` while still requiring a trusted signing time. Key-based verification does not need `IgnoreObserverTimestamps`, and keyless verification checks the short-lived certificate against the timestamp.
+- For key-based verification, the public key must be valid at the time of the timestamp.
+
+A timestamp from a TSA that is not in the trusted root is not counted. A malformed annotation fails the verification of that signature.
+
 ## References
 
 - Zachary Newman, John Speed Meyers, and Santiago Torres-Arias. 2022. Sigstore: software signing for everybody. In Proceedings of the 2022 ACM SIGSAC Conference on Computer and Communications Security. 2353-2367. [https://doi.org/10.1145/3548606.3560596](https://doi.org/10.1145/3548606.3560596)
