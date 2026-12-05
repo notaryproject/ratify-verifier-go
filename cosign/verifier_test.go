@@ -1792,7 +1792,96 @@ func TestCreateVerifier_ErrorCases(t *testing.T) {
 	}
 }
 
-// Test NewVerifier with different getVerifier paths to improve coverage
+func TestCreateKeyVerifiers(t *testing.T) {
+	_, publicKey1, err := generateTestKey()
+	if err != nil {
+		t.Fatalf("Failed to generate test key 1: %v", err)
+	}
+	_, publicKey2, err := generateTestKey()
+	if err != nil {
+		t.Fatalf("Failed to generate test key 2: %v", err)
+	}
+
+	getPublicKeys := (&testTrustedPublicKeys{
+		configs: []*PublicKeyConfig{
+			{PublicKey: publicKey1},
+			{PublicKey: publicKey2},
+		},
+	}).GetPublicKeys
+
+	tests := []struct {
+		name          string
+		getPublicKeys func(ctx context.Context) ([]*PublicKeyConfig, error)
+		tufOptions    *tuf.Options
+		wantVerifiers int
+		errorMsg      string
+	}{
+		{
+			name:          "one verifier per public key",
+			getPublicKeys: getPublicKeys,
+			wantVerifiers: 2,
+		},
+		{
+			name:          "trusted root error",
+			getPublicKeys: getPublicKeys,
+			tufOptions: &tuf.Options{
+				RepositoryBaseURL: "invalid-url",
+			},
+			errorMsg: "failed to create TUF client",
+		},
+		{
+			name:          "no public keys",
+			getPublicKeys: (&testTrustedPublicKeys{}).GetPublicKeys,
+			errorMsg:      "no public keys found",
+		},
+		{
+			name: "nil public key config",
+			getPublicKeys: (&testTrustedPublicKeys{
+				configs: []*PublicKeyConfig{nil},
+			}).GetPublicKeys,
+			errorMsg: "public key config cannot be nil",
+		},
+		{
+			name: "error getting public keys",
+			getPublicKeys: (&testTrustedPublicKeys{
+				err: fmt.Errorf("key provider unavailable"),
+			}).GetPublicKeys,
+			errorMsg: "key provider unavailable",
+		},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			opts := &VerifierOptions{
+				Name:          "test-verifier",
+				TrustedRoot:   &root.TrustedRoot{},
+				GetPublicKeys: tt.getPublicKeys,
+			}
+			if tt.tufOptions != nil {
+				opts.TrustedRoot = nil
+				opts.TUFOptions = tt.tufOptions
+			}
+			verifiers, err := createKeyVerifiers(opts)
+			if tt.errorMsg != "" {
+				if err == nil {
+					t.Fatalf("Expected error but got none")
+				}
+				if !strings.Contains(err.Error(), tt.errorMsg) {
+					t.Errorf("Expected error message to contain '%s', got '%s'", tt.errorMsg, err.Error())
+				}
+				return
+			}
+			if err != nil {
+				t.Fatalf("Unexpected error: %v", err)
+			}
+			if len(verifiers) != tt.wantVerifiers {
+				t.Errorf("Expected %d verifiers, got %d", tt.wantVerifiers, len(verifiers))
+			}
+		})
+	}
+}
+
+// Test NewVerifier with different getVerifiers paths to improve coverage
 func TestNewVerifier_GetVerifierPaths(t *testing.T) {
 	_, publicKey, err := generateTestKey()
 	if err != nil {
@@ -1844,11 +1933,14 @@ func TestNewVerifier_GetVerifierPaths(t *testing.T) {
 					t.Errorf("Expected verifier but got nil")
 				}
 
-				// Test the getVerifier function directly
-				if verifier.getVerifier != nil {
-					_, err := verifier.getVerifier()
+				// Test the getVerifiers function directly
+				if verifier.getVerifiers != nil {
+					verifiers, err := verifier.getVerifiers()
 					if err != nil {
-						t.Errorf("getVerifier failed: %v", err)
+						t.Errorf("getVerifiers failed: %v", err)
+					}
+					if len(verifiers) != 1 {
+						t.Errorf("Expected 1 verifier, got %d", len(verifiers))
 					}
 				}
 			}
@@ -2146,22 +2238,42 @@ func TestGetBundleMsgSignature_DigestAlgorithms(t *testing.T) {
 	}
 }
 
-// Test verifyBundle with getVerifier error to improve coverage
+// Test verifyBundle with getVerifiers error to improve coverage
 func TestVerifier_VerifyBundleGetVerifierError(t *testing.T) {
 	verifier := &Verifier{
 		name:       "test-verifier",
 		ignoreTLog: true,
-		getVerifier: func() (*verify.Verifier, error) {
+		getVerifiers: func() ([]*verify.Verifier, error) {
 			return nil, fmt.Errorf("failed to get verifier")
 		},
 	}
 
 	_, err := verifier.verifyBundle(nil, digest.FromString("test"))
 	if err == nil {
-		t.Errorf("Expected error from getVerifier but got none")
+		t.Errorf("Expected error from getVerifiers but got none")
 	}
 	if !strings.Contains(err.Error(), "failed to get verifier") {
-		t.Errorf("Expected getVerifier error but got: %v", err)
+		t.Errorf("Expected getVerifiers error but got: %v", err)
+	}
+}
+
+// Test that verifyBundle fails closed when there is no verifier to check the
+// signature with.
+func TestVerifier_VerifyBundleNoVerifiers(t *testing.T) {
+	verifier := &Verifier{
+		name:       "test-verifier",
+		ignoreTLog: true,
+		getVerifiers: func() ([]*verify.Verifier, error) {
+			return nil, nil
+		},
+	}
+
+	result, err := verifier.verifyBundle(nil, digest.FromString("test"))
+	if err == nil {
+		t.Fatalf("Expected error without verifiers but got result: %v", result)
+	}
+	if !strings.Contains(err.Error(), "no verifier is configured") {
+		t.Errorf("Expected no verifier error but got: %v", err)
 	}
 }
 
@@ -2433,6 +2545,121 @@ func TestVerifier_IgnoreObserverTimestamps(t *testing.T) {
 				if result.Err == nil {
 					t.Fatalf("expected verification to fail without a timestamp, but it succeeded")
 				}
+			}
+		})
+	}
+}
+
+// TestVerifier_MultiplePublicKeys verifies that key-based verification checks a
+// signature against every configured public key, not only the first one, and
+// still rejects signatures made with a key that is not configured.
+func TestVerifier_MultiplePublicKeys(t *testing.T) {
+	ctx := context.Background()
+	repo := "test/repo"
+
+	privA, pubA, err := generateTestKey()
+	if err != nil {
+		t.Fatalf("failed to generate test key A: %v", err)
+	}
+	privB, pubB, err := generateTestKey()
+	if err != nil {
+		t.Fatalf("failed to generate test key B: %v", err)
+	}
+	privUnknown, _, err := generateTestKey()
+	if err != nil {
+		t.Fatalf("failed to generate unknown test key: %v", err)
+	}
+
+	tests := []struct {
+		name       string
+		signer     *ecdsa.PrivateKey
+		publicKeys []crypto.PublicKey
+		// wantErr is a substring of the expected signature verification
+		// error, or empty if the signature is expected to verify.
+		wantErr string
+	}{
+		{
+			name:       "signed with the first key",
+			signer:     privA,
+			publicKeys: []crypto.PublicKey{pubA, pubB},
+		},
+		{
+			name:       "signed with the second key",
+			signer:     privB,
+			publicKeys: []crypto.PublicKey{pubA, pubB},
+		},
+		{
+			name:       "signed with a key that is not configured",
+			signer:     privUnknown,
+			publicKeys: []crypto.PublicKey{pubA, pubB},
+			wantErr:    "invalid signature",
+		},
+		{
+			name:       "no public keys configured",
+			signer:     privA,
+			publicKeys: nil,
+			wantErr:    "no public keys found",
+		},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			manifestBytes, err := createTestManifest([]ocispec.Descriptor{signKeyLayer(t, tt.signer)})
+			if err != nil {
+				t.Fatalf("failed to create test manifest: %v", err)
+			}
+			artifactDesc := ocispec.Descriptor{
+				ArtifactType: mediaTypeCosignArtifactSignature,
+				MediaType:    ocispec.MediaTypeImageManifest,
+				Digest:       digest.FromBytes(manifestBytes),
+				Size:         int64(len(manifestBytes)),
+			}
+			store := newMockStore()
+			store.addManifest(repo, artifactDesc, manifestBytes)
+
+			var configs []*PublicKeyConfig
+			for _, publicKey := range tt.publicKeys {
+				configs = append(configs, &PublicKeyConfig{
+					PublicKey:          publicKey,
+					SignatureAlgorithm: crypto.SHA256,
+				})
+			}
+			verifier, err := NewVerifier(&VerifierOptions{
+				Name:                     "test-verifier",
+				TrustedRoot:              &root.TrustedRoot{},
+				GetPublicKeys:            (&testTrustedPublicKeys{configs: configs}).GetPublicKeys,
+				IdentityPolicies:         []verify.PolicyOption{verify.WithKey()},
+				IgnoreTLog:               true,
+				IgnoreObserverTimestamps: true,
+			})
+			if err != nil {
+				t.Fatalf("failed to create verifier: %v", err)
+			}
+
+			result, err := verifier.Verify(ctx, &ratify.VerifyOptions{
+				Store:              store,
+				Repository:         repo,
+				ArtifactDescriptor: artifactDesc,
+			})
+			if err != nil {
+				t.Fatalf("unexpected error during verification: %v", err)
+			}
+
+			reports := result.Detail.(map[string][]*layerReport)["verifiedSignatures"]
+			if len(reports) != 1 {
+				t.Fatalf("expected 1 layer report, got %d", len(reports))
+			}
+			if tt.wantErr == "" {
+				if result.Err != nil {
+					t.Fatalf("expected verification to succeed, got error: %v (layer error: %v)", result.Err, reports[0].Error)
+				}
+				return
+			}
+			if result.Err == nil {
+				t.Fatalf("expected verification to fail, but it succeeded")
+			}
+			if reports[0].Error == nil || !strings.Contains(reports[0].Error.Error(), tt.wantErr) {
+				t.Fatalf("expected layer error containing %q, got: %v", tt.wantErr, reports[0].Error)
 			}
 		})
 	}

@@ -81,7 +81,8 @@ type VerifierOptions struct {
 	// If not provided, the default Sigstore trusted root will be used.
 	TrustedRoot *root.TrustedRoot
 
-	// GetPublicKeys retrieves the public keys for key-based verification.
+	// GetPublicKeys retrieves the public keys for key-based verification. A
+	// signature is accepted if it verifies against any of the public keys.
 	GetPublicKeys func(ctx context.Context) ([]*PublicKeyConfig, error)
 
 	// IdentityPolicies contains policies for keyless verification.
@@ -113,7 +114,11 @@ type Verifier struct {
 	identityPolicies []verify.PolicyOption
 	ignoreTLog       bool
 	getPublicKeys    func(context.Context) ([]*PublicKeyConfig, error)
-	getVerifier      func() (*verify.Verifier, error)
+
+	// getVerifiers returns the verifiers to verify a signature with. The
+	// signature is valid if any of them accepts it. Key-based verification has
+	// one verifier per public key.
+	getVerifiers func() ([]*verify.Verifier, error)
 }
 
 // NewVerifier creates a new Cosign verifier.
@@ -125,23 +130,23 @@ func NewVerifier(opts *VerifierOptions) (*Verifier, error) {
 		return nil, fmt.Errorf("verifier name is required")
 	}
 
-	var getVerifier func() (*verify.Verifier, error)
+	var getVerifiers func() ([]*verify.Verifier, error)
 	if opts.GetPublicKeys != nil {
-		getVerifier = func() (*verify.Verifier, error) {
-			return createVerifier(opts)
+		getVerifiers = func() ([]*verify.Verifier, error) {
+			return createKeyVerifiers(opts)
 		}
 	} else {
 		v, err := createVerifier(opts)
 		if err != nil {
 			return nil, fmt.Errorf("failed to create verifier: %w", err)
 		}
-		getVerifier = func() (*verify.Verifier, error) {
-			return v, nil
+		getVerifiers = func() ([]*verify.Verifier, error) {
+			return []*verify.Verifier{v}, nil
 		}
 	}
 
 	return &Verifier{
-		getVerifier:      getVerifier,
+		getVerifiers:     getVerifiers,
 		name:             opts.Name,
 		identityPolicies: opts.IdentityPolicies,
 		ignoreTLog:       opts.IgnoreTLog,
@@ -149,36 +154,73 @@ func NewVerifier(opts *VerifierOptions) (*Verifier, error) {
 	}, nil
 }
 
+// createVerifier creates the verifier for keyless verification.
 func createVerifier(opts *VerifierOptions) (*verify.Verifier, error) {
-	var trustedMaterial root.TrustedMaterialCollection
+	trustedRoot, err := getTrustedRoot(opts)
+	if err != nil {
+		return nil, err
+	}
 
-	// Create trusted material from public keys if provided.
+	// Create the underlying cosign verifier
+	return verify.NewVerifier(trustedRoot, getVerifierOptions(opts)...)
+}
+
+// createKeyVerifiers creates one verifier per public key for key-based
+// verification. Cosign signatures carry no key hint, and sigstore-go looks up
+// the public key of a signature by its hint, so a single verifier trusting all
+// the keys would only ever check signatures against the first key.
+func createKeyVerifiers(opts *VerifierOptions) ([]*verify.Verifier, error) {
 	trustedPublicKeyMaterial, err := createTrustedMaterialFromPublicKeys(context.Background(), opts.GetPublicKeys)
 	if err != nil {
 		return nil, fmt.Errorf("failed to create trusted material from public keys: %w", err)
 	}
-	trustedMaterial = append(trustedMaterial, trustedPublicKeyMaterial...)
-
-	// Keyless verification: use provided trusted root or fetch from TUF
-	if opts.TrustedRoot != nil {
-		trustedMaterial = append(trustedMaterial, opts.TrustedRoot)
-	} else {
-		// Fetch default Sigstore trusted root
-		if opts.TUFOptions == nil {
-			opts.TUFOptions = tuf.DefaultOptions()
-		}
-		tufClient, err := tuf.New(opts.TUFOptions)
-		if err != nil {
-			return nil, fmt.Errorf("failed to create TUF client: %w", err)
-		}
-
-		trustedRoot, err := root.GetTrustedRoot(tufClient)
-		if err != nil {
-			return nil, fmt.Errorf("failed to fetch trusted root: %w", err)
-		}
-		trustedMaterial = append(trustedMaterial, trustedRoot)
+	if len(trustedPublicKeyMaterial) == 0 {
+		return nil, errors.New("no public keys found for key-based verification")
 	}
 
+	trustedRoot, err := getTrustedRoot(opts)
+	if err != nil {
+		return nil, err
+	}
+	verifierOpts := getVerifierOptions(opts)
+
+	verifiers := make([]*verify.Verifier, 0, len(trustedPublicKeyMaterial))
+	for _, publicKeyMaterial := range trustedPublicKeyMaterial {
+		trustedMaterial := root.TrustedMaterialCollection{publicKeyMaterial, trustedRoot}
+		v, err := verify.NewVerifier(trustedMaterial, verifierOpts...)
+		if err != nil {
+			return nil, err
+		}
+		verifiers = append(verifiers, v)
+	}
+	return verifiers, nil
+}
+
+// getTrustedRoot returns the configured trusted root, or fetches the default
+// Sigstore trusted root via TUF if none is configured.
+func getTrustedRoot(opts *VerifierOptions) (root.TrustedMaterial, error) {
+	if opts.TrustedRoot != nil {
+		return opts.TrustedRoot, nil
+	}
+
+	// Fetch default Sigstore trusted root
+	if opts.TUFOptions == nil {
+		opts.TUFOptions = tuf.DefaultOptions()
+	}
+	tufClient, err := tuf.New(opts.TUFOptions)
+	if err != nil {
+		return nil, fmt.Errorf("failed to create TUF client: %w", err)
+	}
+
+	trustedRoot, err := root.GetTrustedRoot(tufClient)
+	if err != nil {
+		return nil, fmt.Errorf("failed to fetch trusted root: %w", err)
+	}
+	return trustedRoot, nil
+}
+
+// getVerifierOptions returns the sigstore-go verifier options for opts.
+func getVerifierOptions(opts *VerifierOptions) []verify.VerifierOption {
 	// Create verifier options for signature verification
 	var verifierOpts []verify.VerifierOption
 
@@ -202,8 +244,7 @@ func createVerifier(opts *VerifierOptions) (*verify.Verifier, error) {
 		verifierOpts = append(verifierOpts, verify.WithSignedCertificateTimestamps(1))
 	}
 
-	// Create the underlying cosign verifier
-	return verify.NewVerifier(trustedMaterial, verifierOpts...)
+	return verifierOpts
 }
 
 func createTrustedMaterialFromPublicKeys(ctx context.Context, getPublicKeys func(context.Context) ([]*PublicKeyConfig, error)) ([]root.TrustedMaterial, error) {
@@ -326,7 +367,7 @@ func (v *Verifier) verifySignatureLayer(manifestLayer ocispec.Descriptor) (*veri
 	return v.verifyBundle(bun, manifestLayer.Digest)
 }
 
-// verifyBundle verifies the bundle using the configured verifier.
+// verifyBundle verifies the bundle using the configured verifiers.
 func (v *Verifier) verifyBundle(bundleObj *bundle.Bundle, layer digest.Digest) (*verify.VerificationResult, error) {
 	digestBytes, err := hex.DecodeString(layer.Encoded())
 	if err != nil {
@@ -335,11 +376,25 @@ func (v *Verifier) verifyBundle(bundleObj *bundle.Bundle, layer digest.Digest) (
 
 	// Create artifact policy
 	artifactPolicy := verify.WithArtifactDigest(string(layer.Algorithm()), digestBytes)
-	verifier, err := v.getVerifier()
+	verifiers, err := v.getVerifiers()
 	if err != nil {
 		return nil, fmt.Errorf("failed to get verifier: %w", err)
 	}
-	return verifier.Verify(bundleObj, verify.NewPolicy(artifactPolicy, v.identityPolicies...))
+	if len(verifiers) == 0 {
+		return nil, errors.New("no verifier is configured")
+	}
+	policy := verify.NewPolicy(artifactPolicy, v.identityPolicies...)
+
+	// The signature is valid if any of the verifiers accepts it.
+	var errs []error
+	for _, verifier := range verifiers {
+		result, err := verifier.Verify(bundleObj, policy)
+		if err == nil {
+			return result, nil
+		}
+		errs = append(errs, err)
+	}
+	return nil, errors.Join(errs...)
 }
 
 // getBundleVerificationMaterial returns the bundle verification material from
